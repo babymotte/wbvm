@@ -58,22 +58,14 @@ async function listVersions() {
 }
 
 async function installVersion(version) {
-  const releases = loadReleases();
-  const versionName =
-    version === "latest" ? getLatest(releases) : "v" + version;
-  version = versionName.substring(1);
-  let release;
-  for (const r of releases) {
-    if (r.name === versionName) {
-      release = r;
-      break;
-    }
-  }
+  const release = await resolveRelease(version);
 
   if (!release) {
-    console.error(`No release with name v${version}, "found.`);
+    console.error(`No release found for version ${version}.`);
     return;
   }
+
+  version = release.name.substring(1);
 
   let zipFileName;
 
@@ -140,9 +132,15 @@ function useVersion(version) {
 }
 
 async function setDefaultVersion(version) {
-  const versionName =
-    version === "latest" ? getLatest(loadReleases()) : "v" + version;
-  version = versionName.substring(1);
+  // a specific version only needs to be installed; just "latest" needs the release list
+  if (version === "latest") {
+    const release = await resolveRelease(version);
+    if (!release) {
+      console.error("Could not determine the latest release.");
+      return;
+    }
+    version = release.name.substring(1);
+  }
 
   if (!isInstalled(version)) {
     console.error(
@@ -165,12 +163,37 @@ async function setDefaultVersion(version) {
 
 function loadReleases() {
   const file = path.join(ROOT_DIR, "releases.json");
-  const data = fs.readFileSync(file);
-  return JSON.parse(data);
+  if (!fs.existsSync(file)) {
+    return [];
+  }
+  try {
+    return JSON.parse(fs.readFileSync(file));
+  } catch (err) {
+    console.error("Could not read releases file:", err.message);
+    return [];
+  }
 }
 
-function getLatest(releases) {
-  return releases[0].name;
+function findRelease(releases, version) {
+  if (version === "latest") {
+    return releases[0];
+  }
+  return releases.find((r) => r.name === "v" + version);
+}
+
+// Uses the cached releases.json if it already contains the requested version,
+// otherwise refreshes it from GitHub first. "latest" always triggers a refresh,
+// since the cache can't tell whether a newer release exists; if the refresh
+// fails, the cached latest is used.
+async function resolveRelease(version) {
+  if (version !== "latest") {
+    const cached = findRelease(loadReleases(), version);
+    if (cached) {
+      return cached;
+    }
+  }
+  await fetchVersions();
+  return findRelease(loadReleases(), version);
 }
 
 function isInstalled(version) {
