@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { program } from "commander";
+import { program, Option } from "commander";
 import axios from "axios";
 import path from "node:path";
 import os from "os";
@@ -11,6 +11,8 @@ import decompress from "decompress";
 
 const HOME_DIR = os.homedir();
 const ROOT_DIR = path.join(HOME_DIR, ".wbvm");
+
+const EDITIONS = ["standard", "embedded", "commercial", "embedded-commercial"];
 
 const finished = promisify(stream.finished);
 
@@ -50,7 +52,12 @@ async function listVersions() {
     const releases = loadReleases().map((r) => r.name);
     for (const r of releases) {
       const version = r.substring(1);
-      console.log(isInstalled(version) ? `${version} (installed)` : version);
+      const installed = installedEditions(version);
+      console.log(
+        installed.length
+          ? `${version} (installed: ${installed.join(", ")})`
+          : version,
+      );
     }
   } catch (err) {
     console.error("Could not fetch available releases:", err.message);
@@ -67,48 +74,67 @@ async function installVersion(version, options = {}) {
 
   version = release.name.substring(1);
 
-  let zipFileName;
-
-  switch (process.platform) {
-    case "linux": {
-      zipFileName = "worterbuch-x86_64-unknown-linux-gnu.zip";
-      break;
-    }
-    case "win32": {
-      zipFileName = "worterbuch-x86_64-pc-windows-msvc.zip";
-      break;
-    }
-    case "darwin": {
-      zipFileName = "worterbuch-x86_64-apple-darwin.zip";
-      break;
-    }
-    default: {
-      console.error("Operating system", process.platform, "is not supported.");
-      return;
-    }
+  const targets = getTargets();
+  if (!targets) {
+    console.error(
+      `Platform ${process.platform}/${process.arch} is not supported.`
+    );
+    return;
   }
 
-  let asset;
+  // ARMv6 boards only get current releases as embedded builds, so default to
+  // those there, falling back to standard for older releases that lack them.
+  // An edition given explicitly is used as is.
+  const editions = options.edition
+    ? [options.edition]
+    : isArmV6()
+      ? ["embedded", "standard"]
+      : ["standard"];
 
-  for (const a of release.assets) {
-    if (a.name === zipFileName) {
-      asset = a;
+  // in order of preference: requested edition first, native target first
+  const candidates = editions.flatMap((edition) =>
+    targets.map((target) => ({
+      edition,
+      label: `${edition} ${target}`,
+      file:
+        edition === "standard"
+          ? `worterbuch-${target}.zip`
+          : `worterbuch-${edition}-${target}.zip`,
+    }))
+  );
+
+  let asset;
+  let edition;
+  for (const candidate of candidates) {
+    asset = release.assets.find((a) => a.name === candidate.file);
+    if (asset) {
+      edition = candidate.edition;
+      if (candidate !== candidates[0]) {
+        console.log(
+          `No ${candidates[0].label} build in this release, using ${candidate.label}.`
+        );
+      }
       break;
     }
   }
 
   if (!asset) {
-    console.error("No asset found for this OS.");
+    console.error(
+      `Release ${release.name} has no ${candidates[0].label} build.`
+    );
     return;
   }
 
+  const zipFileName = asset.name;
   const zipFilePath = path.join(ROOT_DIR, zipFileName);
 
   try {
     await downloadFile(asset.browser_download_url, zipFilePath);
 
-    const versionDir = path.join(ROOT_DIR, version);
+    const versionDir = installDir(version, edition);
 
+    // start from a clean dir, so a reinstall leaves no stale files behind
+    fs.rmSync(versionDir, { recursive: true, force: true });
     await decompress(zipFilePath, versionDir);
 
     const files = fs.readdirSync(versionDir);
@@ -121,7 +147,7 @@ async function installVersion(version, options = {}) {
       }
     });
 
-    console.log("Ok");
+    console.log(`Installed ${version} (${edition}).`);
   } catch (err) {
     console.error("Failed to install:", err.message);
     return;
@@ -129,20 +155,61 @@ async function installVersion(version, options = {}) {
 
   if (options.default) {
     try {
-      if (await setDefaultVersion(version)) {
-        console.log(`Set ${version} as default.`);
-      }
+      await setDefaultVersion(version, { edition });
     } catch (err) {
       console.error("Failed to set default version:", err.message);
     }
   }
 }
 
+// Build targets for the current platform, native first, followed by
+// targets the OS can run through emulation (Rosetta 2 on Apple Silicon,
+// x64 emulation on Windows on ARM). Returns null if unsupported.
+function getTargets() {
+  const { platform, arch } = process;
+  if (platform === "linux") {
+    switch (arch) {
+      case "x64":
+        return ["x86_64-unknown-linux-gnu"];
+      case "arm64":
+        return ["aarch64-unknown-linux-gnu"];
+      case "arm":
+        // ARMv7 can also run ARMv6 builds, but not the other way round
+        return isArmV6()
+          ? ["arm-unknown-linux-gnueabihf"]
+          : ["armv7-unknown-linux-gnueabihf", "arm-unknown-linux-gnueabihf"];
+    }
+  } else if (platform === "darwin") {
+    switch (arch) {
+      case "x64":
+        return ["x86_64-apple-darwin"];
+      case "arm64":
+        return ["aarch64-apple-darwin", "x86_64-apple-darwin"];
+    }
+  } else if (platform === "win32") {
+    switch (arch) {
+      case "x64":
+      case "arm64":
+        return ["x86_64-pc-windows-msvc"];
+    }
+  }
+  return null;
+}
+
+function isArmV6() {
+  return (
+    process.platform === "linux" &&
+    process.arch === "arm" &&
+    // missing means unknown: assume v6, whose builds also run on v7+
+    parseInt(process.config.variables.arm_version ?? "6", 10) < 7
+  );
+}
+
 function useVersion(version) {
   console.log("use", version);
 }
 
-async function setDefaultVersion(version) {
+async function setDefaultVersion(version, options = {}) {
   // a specific version only needs to be installed; just "latest" needs the release list
   if (version === "latest") {
     const release = await resolveRelease(version);
@@ -153,7 +220,10 @@ async function setDefaultVersion(version) {
     version = release.name.substring(1);
   }
 
-  if (!isInstalled(version)) {
+  const installed = installedEditions(version);
+  let edition = options.edition;
+
+  if (!installed.length) {
     console.error(
       "Version",
       version,
@@ -162,8 +232,28 @@ async function setDefaultVersion(version) {
     return false;
   }
 
+  if (!edition) {
+    // the only installed edition, or else the platform's default edition
+    const preferred = isArmV6() ? "embedded" : "standard";
+    if (installed.length === 1) {
+      edition = installed[0];
+    } else if (installed.includes(preferred)) {
+      edition = preferred;
+    } else {
+      console.error(
+        `Version ${version} is installed in several editions (${installed.join(", ")}), please pick one with --edition.`,
+      );
+      return false;
+    }
+  } else if (!installed.includes(edition)) {
+    console.error(
+      `Version ${version} is not installed in the ${edition} edition (installed: ${installed.join(", ")}).`,
+    );
+    return false;
+  }
+
   const binPath = path.join(ROOT_DIR, "bin");
-  const dirPath = path.join(ROOT_DIR, version);
+  const dirPath = installDir(version, edition);
 
   // no existsSync check: it follows symlinks and would miss a dangling link
   fs.rmSync(binPath, { recursive: true, force: true });
@@ -174,6 +264,7 @@ async function setDefaultVersion(version) {
     binPath,
     process.platform === "win32" ? "junction" : "dir",
   );
+  console.log(`Default is now ${version} (${edition}).`);
   return true;
 }
 
@@ -212,13 +303,32 @@ async function resolveRelease(version) {
   return findRelease(loadReleases(), version);
 }
 
-function isInstalled(version) {
-  const filePath = path.join(ROOT_DIR, version, "worterbuch");
-  if (!fs.existsSync(filePath)) {
-    return false;
-  }
-  const stats = fs.statSync(filePath);
-  return stats.isFile();
+// The standard edition keeps the bare version as dir name, so installs made
+// before editions were supported are still found.
+function installDir(version, edition) {
+  return path.join(
+    ROOT_DIR,
+    edition === "standard" ? version : `${version}-${edition}`,
+  );
+}
+
+function isInstalled(version, edition) {
+  const dir = installDir(version, edition);
+  return ["worterbuch", "worterbuch.exe"].some((name) => {
+    try {
+      return fs.statSync(path.join(dir, name)).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function installedEditions(version) {
+  return EDITIONS.filter((edition) => isInstalled(version, edition));
+}
+
+function editionOption(description) {
+  return new Option("-e, --edition <edition>", description).choices(EDITIONS);
 }
 
 function main() {
@@ -243,6 +353,11 @@ function main() {
     .alias("i")
     .description("Install specified version")
     .option("-d, --default", "Set the installed version as the default version")
+    .addOption(
+      editionOption(
+        "Edition to install (default: embedded on ARMv6, otherwise standard)",
+      ),
+    )
     .action(installVersion);
 
   program
@@ -254,6 +369,11 @@ function main() {
     .command("default <version>")
     .alias("d")
     .description("Set the specified version as the default version to use")
+    .addOption(
+      editionOption(
+        "Edition to use, needed only if several editions of the version are installed",
+      ),
+    )
     .action(setDefaultVersion);
 
   program.parse(process.argv);
