@@ -156,11 +156,11 @@ async function setDefaultVersion(version) {
   const binPath = path.join(ROOT_DIR, "bin");
   const dirPath = path.join(ROOT_DIR, version);
 
-  if (fs.existsSync(binPath)) {
-    fs.rmSync(binPath, { recursive: true, force: true });
-  }
+  // no existsSync check: it follows symlinks and would miss a dangling link
+  fs.rmSync(binPath, { recursive: true, force: true });
 
-  fs.symlinkSync(dirPath, binPath);
+  // junctions don't require admin rights / developer mode on Windows
+  fs.symlinkSync(dirPath, binPath, process.platform === "win32" ? "junction" : "dir");
 }
 
 function loadReleases() {
