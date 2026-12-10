@@ -222,17 +222,12 @@ function isInstalled(version) {
 }
 
 function main() {
-  if (!fs.existsSync(ROOT_DIR)) {
-    try {
-      fs.mkdirSync(ROOT_DIR);
-    } catch (err) {
-      console.error("Error creating app dir:", err.message);
-    }
-    if (!fs.existsSync(ROOT_DIR)) {
-      process.exit(1);
-    } else {
-      console.log("App dir already exists.");
-    }
+  try {
+    // recursive: no error if the dir already exists
+    fs.mkdirSync(ROOT_DIR, { recursive: true });
+  } catch (err) {
+    console.error("Error creating app dir:", err.message);
+    process.exit(1);
   }
 
   program.version("1.0.0").description("Manage Wörterbuch versions");
