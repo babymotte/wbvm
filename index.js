@@ -57,7 +57,7 @@ async function listVersions() {
   }
 }
 
-async function installVersion(version) {
+async function installVersion(version, options = {}) {
   const release = await resolveRelease(version);
 
   if (!release) {
@@ -124,6 +124,17 @@ async function installVersion(version) {
     console.log("Ok");
   } catch (err) {
     console.error("Failed to install:", err.message);
+    return;
+  }
+
+  if (options.default) {
+    try {
+      if (await setDefaultVersion(version)) {
+        console.log(`Set ${version} as default.`);
+      }
+    } catch (err) {
+      console.error("Failed to set default version:", err.message);
+    }
   }
 }
 
@@ -137,7 +148,7 @@ async function setDefaultVersion(version) {
     const release = await resolveRelease(version);
     if (!release) {
       console.error("Could not determine the latest release.");
-      return;
+      return false;
     }
     version = release.name.substring(1);
   }
@@ -148,7 +159,7 @@ async function setDefaultVersion(version) {
       version,
       "is not installed, please install it first!"
     );
-    return;
+    return false;
   }
 
   const binPath = path.join(ROOT_DIR, "bin");
@@ -159,6 +170,7 @@ async function setDefaultVersion(version) {
 
   // junctions don't require admin rights / developer mode on Windows
   fs.symlinkSync(dirPath, binPath, process.platform === "win32" ? "junction" : "dir");
+  return true;
 }
 
 function loadReleases() {
@@ -229,6 +241,7 @@ function main() {
   program
     .command("install <version>")
     .description("Install specified version")
+    .option("-d, --default", "Set the installed version as the default version")
     .action(installVersion);
 
   program
