@@ -30,11 +30,47 @@ async function downloadFile(fileUrl, outputLocationPath) {
 
 async function fetchVersions() {
   try {
-    const releases = (
-      await axios.get(
-        "https://api.github.com/repos/babymotte/worterbuch/releases",
-      )
-    ).data;
+    // GitHub pages the release list (at most 100 per page), so read all pages
+    const releases = [];
+    for (let page = 1; ; page++) {
+      const batch = (
+        await axios.get(
+          "https://api.github.com/repos/babymotte/worterbuch/releases",
+          { params: { per_page: 100, page } },
+        )
+      ).data;
+      // keep only what wbvm uses, the full API response is several MB
+      for (const r of batch) {
+        releases.push({
+          name: r.name,
+          prerelease: r.prerelease,
+          assets: r.assets.map((a) => ({
+            name: a.name,
+            browser_download_url: a.browser_download_url,
+          })),
+        });
+      }
+      if (batch.length < 100) {
+        break;
+      }
+    }
+
+    // the release marked as "latest" on GitHub; a 404 means there is none
+    try {
+      const latest = (
+        await axios.get(
+          "https://api.github.com/repos/babymotte/worterbuch/releases/latest",
+        )
+      ).data;
+      const release = releases.find((r) => r.name === latest.name);
+      if (release) {
+        release.latest = true;
+      }
+    } catch (err) {
+      if (err.response?.status !== 404) {
+        throw err;
+      }
+    }
     const file = path.join(ROOT_DIR, "releases.json");
     try {
       fs.writeFileSync(file, JSON.stringify(releases, null, 2));
@@ -46,12 +82,14 @@ async function fetchVersions() {
   }
 }
 
-async function listVersions() {
+async function listVersions(options = {}) {
   try {
     await fetchVersions();
-    const releases = loadReleases().map((r) => r.name);
-    for (const r of releases) {
-      const version = r.substring(1);
+    for (const release of loadReleases()) {
+      const version = release.name.substring(1);
+      if (!options.all && release.prerelease) {
+        continue;
+      }
       const installed = installedEditions(version);
       console.log(
         installed.length
@@ -283,7 +321,7 @@ function loadReleases() {
 
 function findRelease(releases, version) {
   if (version === "latest") {
-    return releases[0];
+    return releases.find((r) => r.latest);
   }
   return releases.find((r) => r.name === "v" + version);
 }
@@ -346,6 +384,7 @@ function main() {
     .command("list")
     .alias("l")
     .description("List available versions")
+    .option("-a, --all", "Also show pre-release versions (alpha, rc, ...)")
     .action(listVersions);
 
   program
