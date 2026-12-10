@@ -260,6 +260,49 @@ function useVersion(version) {
   console.log("use", version);
 }
 
+function showDefaultVersion() {
+  const current = getDefaultVersion();
+  if (!current) {
+    console.log("No default version set.");
+    console.log("To set one, run: wbvm default <version>");
+    return;
+  } else {
+    const missing = isInstalled(current.version, current.edition)
+      ? ""
+      : ", no longer installed";
+    console.log(
+      `Default version: ${current.version} (${current.edition}${missing})`,
+    );
+  }
+  console.log("To change it, run: wbvm default <version>");
+}
+
+// Reads the bin link and maps the dir it points to back to version and
+// edition (see installDir). Returns null if no default is set.
+function getDefaultVersion() {
+  let target;
+  try {
+    target = fs.readlinkSync(path.join(ROOT_DIR, "bin"));
+  } catch {
+    return null;
+  }
+  // junctions on Windows may come back with a trailing separator
+  const dirName = path.basename(target.replace(/[\\/]+$/, ""));
+  // longest suffix first, "-commercial" also ends "-embedded-commercial"
+  const editions = EDITIONS.filter((e) => e !== "standard").sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const edition of editions) {
+    if (dirName.endsWith(`-${edition}`)) {
+      return {
+        version: dirName.slice(0, -edition.length - 1),
+        edition,
+      };
+    }
+  }
+  return { version: dirName, edition: "standard" };
+}
+
 async function setDefaultVersion(version, options = {}) {
   // a specific version only needs to be installed; just "latest" needs the release list
   if (version === "latest") {
@@ -418,15 +461,19 @@ function main() {
     .action(useVersion);
 
   program
-    .command("default <version>")
+    .command("default [version]")
     .alias("d")
-    .description("Set the specified version as the default version to use")
+    .description(
+      "Set the specified version as the default version to use, or show the current default",
+    )
     .addOption(
       editionOption(
         "Edition to use, needed only if several editions of the version are installed",
       ),
     )
-    .action(setDefaultVersion);
+    .action((version, options) =>
+      version ? setDefaultVersion(version, options) : showDefaultVersion(),
+    );
 
   program.parse(process.argv);
 }
