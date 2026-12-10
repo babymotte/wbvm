@@ -9,6 +9,10 @@ import * as stream from "stream";
 import { promisify } from "util";
 import decompress from "decompress";
 
+const { version: WBVM_VERSION } = JSON.parse(
+  fs.readFileSync(new URL("./package.json", import.meta.url)),
+);
+
 const HOME_DIR = os.homedir();
 const ROOT_DIR = path.join(HOME_DIR, ".wbvm");
 
@@ -165,30 +169,39 @@ async function installVersion(version, options = {}) {
 
   const zipFileName = asset.name;
   const zipFilePath = path.join(ROOT_DIR, zipFileName);
+  const versionDir = installDir(version, edition);
+  // unpack next to the target first, so a failed (re)install leaves any
+  // existing installation of this version untouched
+  const tmpDir = versionDir + ".tmp";
 
   try {
     await downloadFile(asset.browser_download_url, zipFilePath);
 
-    const versionDir = installDir(version, edition);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    const files = await decompress(zipFilePath, tmpDir);
+    if (!files.length) {
+      throw new Error("downloaded archive is empty or not a valid zip file");
+    }
 
-    // start from a clean dir, so a reinstall leaves no stale files behind
-    fs.rmSync(versionDir, { recursive: true, force: true });
-    await decompress(zipFilePath, versionDir);
-
-    const files = fs.readdirSync(versionDir);
-
-    files.forEach((file) => {
-      const filePath = path.join(versionDir, file);
-      const stats = fs.statSync(filePath);
-      if (stats.isFile()) {
+    for (const file of fs.readdirSync(tmpDir)) {
+      const filePath = path.join(tmpDir, file);
+      if (fs.statSync(filePath).isFile()) {
         fs.chmodSync(filePath, 0o755);
       }
-    });
+    }
+
+    // replace as a whole, so a reinstall leaves no stale files behind
+    fs.rmSync(versionDir, { recursive: true, force: true });
+    fs.renameSync(tmpDir, versionDir);
 
     console.log(`Installed ${version} (${edition}).`);
   } catch (err) {
     console.error("Failed to install:", err.message);
     return;
+  } finally {
+    // the zip is only needed for unpacking, also drop a partial download
+    fs.rmSync(zipFilePath, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   if (options.default) {
@@ -378,7 +391,7 @@ function main() {
     process.exit(1);
   }
 
-  program.version("1.0.0").description("Manage Wörterbuch versions");
+  program.version(WBVM_VERSION).description("Manage Wörterbuch versions");
 
   program
     .command("list")
