@@ -30,7 +30,7 @@ async function fetchVersions() {
   try {
     const releases = (
       await axios.get(
-        "https://api.github.com/repos/babymotte/worterbuch/releases"
+        "https://api.github.com/repos/babymotte/worterbuch/releases",
       )
     ).data;
     const file = path.join(ROOT_DIR, "releases.json");
@@ -157,7 +157,7 @@ async function setDefaultVersion(version) {
     console.error(
       "Version",
       version,
-      "is not installed, please install it first!"
+      "is not installed, please install it first!",
     );
     return false;
   }
@@ -169,7 +169,11 @@ async function setDefaultVersion(version) {
   fs.rmSync(binPath, { recursive: true, force: true });
 
   // junctions don't require admin rights / developer mode on Windows
-  fs.symlinkSync(dirPath, binPath, process.platform === "win32" ? "junction" : "dir");
+  fs.symlinkSync(
+    dirPath,
+    binPath,
+    process.platform === "win32" ? "junction" : "dir",
+  );
   return true;
 }
 
@@ -235,11 +239,13 @@ function main() {
 
   program
     .command("list")
+    .alias("l")
     .description("List available versions")
     .action(listVersions);
 
   program
     .command("install <version>")
+    .alias("i")
     .description("Install specified version")
     .option("-d, --default", "Set the installed version as the default version")
     .action(installVersion);
@@ -251,6 +257,7 @@ function main() {
 
   program
     .command("default <version>")
+    .alias("d")
     .description("Set the specified version as the default version to use")
     .action(setDefaultVersion);
 
