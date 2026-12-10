@@ -17,11 +17,27 @@ const { version: WBVM_VERSION } = JSON.parse(
 // platform conventions: XDG base dirs on Linux, ~/Library on macOS,
 // %LOCALAPPDATA% on Windows
 const PATHS = envPaths("wbvm", { suffix: "" });
-// installed versions, plus the bin link to the default one
+// installed versions, plus the link to the default one
 const DATA_DIR = PATHS.data;
 // release list and downloads, safe to delete
 const CACHE_DIR = PATHS.cache;
-const BIN_DIR = path.join(DATA_DIR, "bin");
+const IS_WINDOWS = process.platform === "win32";
+// Points to the default version's dir. On Windows this junction is itself
+// the dir to put on PATH (file symlinks need admin rights / developer mode
+// there); elsewhere the default version's binaries are linked into BIN_DIR
+// through it, so switching versions mostly just swaps this one link.
+const DEFAULT_LINK = path.join(DATA_DIR, IS_WINDOWS ? "bin" : "current");
+// XDG doesn't define a bin dir, so same lookup as uv: XDG_BIN_HOME is an
+// informal convention, $XDG_DATA_HOME/../bin mirrors ~/.local/share -> ~/.local/bin
+const BIN_DIR = IS_WINDOWS
+  ? null
+  : process.env.WBVM_BIN_DIR ||
+    process.env.XDG_BIN_HOME ||
+    (process.env.XDG_DATA_HOME &&
+      path.join(process.env.XDG_DATA_HOME, "..", "bin")) ||
+    path.join(os.homedir(), ".local", "bin");
+// the dir that has to be on PATH
+const PATH_DIR = IS_WINDOWS ? DEFAULT_LINK : BIN_DIR;
 const RELEASES_FILE = path.join(CACHE_DIR, "releases.json");
 // where wbvm <= 1.0 kept everything
 const LEGACY_DIR = path.join(os.homedir(), ".wbvm");
@@ -224,8 +240,8 @@ async function installVersion(version, options = {}) {
   checkPath();
 }
 
-// Warns if the worterbuch binaries in BIN_DIR are not what the user gets
-// when running "worterbuch": BIN_DIR missing from PATH, shadowed by another
+// Warns if the worterbuch binaries in PATH_DIR are not what the user gets
+// when running "worterbuch": PATH_DIR missing from PATH, shadowed by another
 // worterbuch earlier in PATH, or no default version set.
 function checkPath() {
   const dirs = (process.env.PATH ?? "")
@@ -233,14 +249,14 @@ function checkPath() {
     .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
 
-  const binIndex = dirs.findIndex((dir) => isSameDir(dir, BIN_DIR));
+  const binIndex = dirs.findIndex((dir) => isSameDir(dir, PATH_DIR));
 
   if (binIndex < 0) {
-    console.warn(`\nWarning: ${BIN_DIR} is not in your PATH.`);
+    console.warn(`\nWarning: ${PATH_DIR} is not in your PATH.`);
     console.warn(
-      process.platform === "win32"
+      IS_WINDOWS
         ? "Add it to your user's Path environment variable to use the installed binaries."
-        : `Add it to use the installed binaries, e.g. in your shell profile:\n  export PATH="${BIN_DIR}:$PATH"`,
+        : `Add it to use the installed binaries, e.g. in your shell profile:\n  export PATH="${PATH_DIR}:$PATH"`,
     );
   } else {
     const found = dirs
@@ -248,7 +264,7 @@ function checkPath() {
       .find((dir) => hasExecutable(dir, "worterbuch"));
     if (found) {
       console.warn(
-        `\nWarning: ${path.join(found, "worterbuch")} comes before ${BIN_DIR} in your PATH and will be used instead.`,
+        `\nWarning: ${path.join(found, "worterbuch")} comes before ${PATH_DIR} in your PATH and will be used instead.`,
       );
     }
   }
@@ -262,13 +278,13 @@ function checkPath() {
 
 function isSameDir(a, b) {
   const normalize = (p) =>
-    process.platform === "win32"
+    IS_WINDOWS
       ? path.resolve(p).toLowerCase()
       : path.resolve(p);
   if (normalize(a) === normalize(b)) {
     return true;
   }
-  // also catches links: BIN_DIR itself is one, to the default version's dir
+  // also catches links, e.g. a PATH entry that is a symlink to PATH_DIR
   try {
     return normalize(fs.realpathSync(a)) === normalize(fs.realpathSync(b));
   } catch {
@@ -278,7 +294,7 @@ function isSameDir(a, b) {
 
 function hasExecutable(dir, name) {
   const candidates =
-    process.platform === "win32"
+    IS_WINDOWS
       ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
           .split(";")
           .filter(Boolean)
@@ -364,7 +380,7 @@ function showDefaultVersion() {
 function getDefaultVersion() {
   let target;
   try {
-    target = fs.readlinkSync(BIN_DIR);
+    target = fs.readlinkSync(DEFAULT_LINK);
   } catch {
     return null;
   }
@@ -431,16 +447,70 @@ async function setDefaultVersion(version, options = {}) {
   const dirPath = installDir(version, edition);
 
   // no existsSync check: it follows symlinks and would miss a dangling link
-  fs.rmSync(BIN_DIR, { recursive: true, force: true });
+  fs.rmSync(DEFAULT_LINK, { recursive: true, force: true });
 
   // junctions don't require admin rights / developer mode on Windows
-  fs.symlinkSync(
-    dirPath,
-    BIN_DIR,
-    process.platform === "win32" ? "junction" : "dir",
-  );
+  fs.symlinkSync(dirPath, DEFAULT_LINK, IS_WINDOWS ? "junction" : "dir");
+
+  if (!IS_WINDOWS) {
+    linkBinaries(dirPath);
+  }
+
   console.log(`Default is now ${version} (${edition}).`);
   return true;
+}
+
+// Links every binary of the default version into BIN_DIR (through
+// DEFAULT_LINK) and removes links to binaries the version doesn't have.
+// Only links pointing into DATA_DIR count as wbvm's own: anything else in
+// BIN_DIR is never touched.
+function linkBinaries(versionDir) {
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+
+  const binaries = new Set(
+    fs
+      .readdirSync(versionDir)
+      .filter((name) => fs.statSync(path.join(versionDir, name)).isFile()),
+  );
+
+  for (const name of fs.readdirSync(BIN_DIR)) {
+    if (!binaries.has(name) && isOwnLink(path.join(BIN_DIR, name))) {
+      fs.rmSync(path.join(BIN_DIR, name));
+    }
+  }
+
+  for (const name of binaries) {
+    const linkPath = path.join(BIN_DIR, name);
+    const target = path.join(DEFAULT_LINK, name);
+    if (isOwnLink(linkPath)) {
+      if (fs.readlinkSync(linkPath) === target) {
+        continue;
+      }
+      fs.rmSync(linkPath);
+    } else if (lstatOrNull(linkPath)) {
+      console.warn(
+        `Warning: ${linkPath} already exists and was not created by wbvm, leaving it alone.`,
+      );
+      continue;
+    }
+    fs.symlinkSync(target, linkPath);
+  }
+}
+
+function isOwnLink(file) {
+  if (!lstatOrNull(file)?.isSymbolicLink()) {
+    return false;
+  }
+  const target = path.resolve(path.dirname(file), fs.readlinkSync(file));
+  return target.startsWith(DATA_DIR + path.sep);
+}
+
+function lstatOrNull(file) {
+  try {
+    return fs.lstatSync(file);
+  } catch {
+    return null;
+  }
 }
 
 function loadReleases() {
@@ -518,7 +588,7 @@ function main() {
   if (fs.existsSync(LEGACY_DIR)) {
     console.warn(
       `Note: ${LEGACY_DIR} is no longer used, versions are now installed in ${DATA_DIR}.\n` +
-        `Reinstall the versions you need, replace ${path.join(LEGACY_DIR, "bin")} with ${BIN_DIR} in your PATH and delete ${LEGACY_DIR}.\n`,
+        `Reinstall the versions you need, replace ${path.join(LEGACY_DIR, "bin")} with ${PATH_DIR} in your PATH and delete ${LEGACY_DIR}.\n`,
     );
   }
 
