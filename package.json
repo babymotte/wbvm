@@ -18,6 +18,7 @@
   "dependencies": {
     "axios": "^1",
     "commander": "^15",
-    "decompress": "^4"
+    "decompress": "^4",
+    "env-paths": "^4"
   }
 }

@@ -8,13 +8,23 @@ import fs from "fs";
 import * as stream from "stream";
 import { promisify } from "util";
 import decompress from "decompress";
+import envPaths from "env-paths";
 
 const { version: WBVM_VERSION } = JSON.parse(
   fs.readFileSync(new URL("./package.json", import.meta.url)),
 );
 
-const HOME_DIR = os.homedir();
-const ROOT_DIR = path.join(HOME_DIR, ".wbvm");
+// platform conventions: XDG base dirs on Linux, ~/Library on macOS,
+// %LOCALAPPDATA% on Windows
+const PATHS = envPaths("wbvm", { suffix: "" });
+// installed versions, plus the bin link to the default one
+const DATA_DIR = PATHS.data;
+// release list and downloads, safe to delete
+const CACHE_DIR = PATHS.cache;
+const BIN_DIR = path.join(DATA_DIR, "bin");
+const RELEASES_FILE = path.join(CACHE_DIR, "releases.json");
+// where wbvm <= 1.0 kept everything
+const LEGACY_DIR = path.join(os.homedir(), ".wbvm");
 
 const EDITIONS = ["standard", "embedded", "commercial", "embedded-commercial"];
 
@@ -75,9 +85,8 @@ async function fetchVersions() {
         throw err;
       }
     }
-    const file = path.join(ROOT_DIR, "releases.json");
     try {
-      fs.writeFileSync(file, JSON.stringify(releases, null, 2));
+      fs.writeFileSync(RELEASES_FILE, JSON.stringify(releases, null, 2));
     } catch (err) {
       console.error("Could not write releases file:", err.message);
     }
@@ -168,7 +177,7 @@ async function installVersion(version, options = {}) {
   }
 
   const zipFileName = asset.name;
-  const zipFilePath = path.join(ROOT_DIR, zipFileName);
+  const zipFilePath = path.join(CACHE_DIR, zipFileName);
   const versionDir = installDir(version, edition);
   // unpack next to the target first, so a failed (re)install leaves any
   // existing installation of this version untouched
@@ -211,6 +220,79 @@ async function installVersion(version, options = {}) {
       console.error("Failed to set default version:", err.message);
     }
   }
+
+  checkPath();
+}
+
+// Warns if the worterbuch binaries in BIN_DIR are not what the user gets
+// when running "worterbuch": BIN_DIR missing from PATH, shadowed by another
+// worterbuch earlier in PATH, or no default version set.
+function checkPath() {
+  const dirs = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+
+  const binIndex = dirs.findIndex((dir) => isSameDir(dir, BIN_DIR));
+
+  if (binIndex < 0) {
+    console.warn(`\nWarning: ${BIN_DIR} is not in your PATH.`);
+    console.warn(
+      process.platform === "win32"
+        ? "Add it to your user's Path environment variable to use the installed binaries."
+        : `Add it to use the installed binaries, e.g. in your shell profile:\n  export PATH="${BIN_DIR}:$PATH"`,
+    );
+  } else {
+    const found = dirs
+      .slice(0, binIndex)
+      .find((dir) => hasExecutable(dir, "worterbuch"));
+    if (found) {
+      console.warn(
+        `\nWarning: ${path.join(found, "worterbuch")} comes before ${BIN_DIR} in your PATH and will be used instead.`,
+      );
+    }
+  }
+
+  if (!getDefaultVersion()) {
+    console.warn(
+      '\nNo default version set yet, run "wbvm default <version>" to choose the version to use.',
+    );
+  }
+}
+
+function isSameDir(a, b) {
+  const normalize = (p) =>
+    process.platform === "win32"
+      ? path.resolve(p).toLowerCase()
+      : path.resolve(p);
+  if (normalize(a) === normalize(b)) {
+    return true;
+  }
+  // also catches links: BIN_DIR itself is one, to the default version's dir
+  try {
+    return normalize(fs.realpathSync(a)) === normalize(fs.realpathSync(b));
+  } catch {
+    return false;
+  }
+}
+
+function hasExecutable(dir, name) {
+  const candidates =
+    process.platform === "win32"
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .filter(Boolean)
+          .map((ext) => name + ext)
+      : [name];
+  return candidates.some((file) => {
+    const filePath = path.join(dir, file);
+    try {
+      fs.accessSync(filePath, fs.constants.X_OK);
+      return fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 
 // Build targets for the current platform, native first, followed by
@@ -282,7 +364,7 @@ function showDefaultVersion() {
 function getDefaultVersion() {
   let target;
   try {
-    target = fs.readlinkSync(path.join(ROOT_DIR, "bin"));
+    target = fs.readlinkSync(BIN_DIR);
   } catch {
     return null;
   }
@@ -346,16 +428,15 @@ async function setDefaultVersion(version, options = {}) {
     return false;
   }
 
-  const binPath = path.join(ROOT_DIR, "bin");
   const dirPath = installDir(version, edition);
 
   // no existsSync check: it follows symlinks and would miss a dangling link
-  fs.rmSync(binPath, { recursive: true, force: true });
+  fs.rmSync(BIN_DIR, { recursive: true, force: true });
 
   // junctions don't require admin rights / developer mode on Windows
   fs.symlinkSync(
     dirPath,
-    binPath,
+    BIN_DIR,
     process.platform === "win32" ? "junction" : "dir",
   );
   console.log(`Default is now ${version} (${edition}).`);
@@ -363,12 +444,11 @@ async function setDefaultVersion(version, options = {}) {
 }
 
 function loadReleases() {
-  const file = path.join(ROOT_DIR, "releases.json");
-  if (!fs.existsSync(file)) {
+  if (!fs.existsSync(RELEASES_FILE)) {
     return [];
   }
   try {
-    return JSON.parse(fs.readFileSync(file));
+    return JSON.parse(fs.readFileSync(RELEASES_FILE));
   } catch (err) {
     console.error("Could not read releases file:", err.message);
     return [];
@@ -401,7 +481,7 @@ async function resolveRelease(version) {
 // before editions were supported are still found.
 function installDir(version, edition) {
   return path.join(
-    ROOT_DIR,
+    DATA_DIR,
     edition === "standard" ? version : `${version}-${edition}`,
   );
 }
@@ -427,11 +507,19 @@ function editionOption(description) {
 
 function main() {
   try {
-    // recursive: no error if the dir already exists
-    fs.mkdirSync(ROOT_DIR, { recursive: true });
+    // recursive: no error if the dirs already exist
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
   } catch (err) {
     console.error("Error creating app dir:", err.message);
     process.exit(1);
+  }
+
+  if (fs.existsSync(LEGACY_DIR)) {
+    console.warn(
+      `Note: ${LEGACY_DIR} is no longer used, versions are now installed in ${DATA_DIR}.\n` +
+        `Reinstall the versions you need, replace ${path.join(LEGACY_DIR, "bin")} with ${BIN_DIR} in your PATH and delete ${LEGACY_DIR}.\n`,
+    );
   }
 
   program.version(WBVM_VERSION).description("Manage Wörterbuch versions");
